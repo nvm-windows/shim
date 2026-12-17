@@ -220,13 +220,37 @@ fn signVersionScriptsAfterReshim(
 ) void {
     if (target_version_dir) |version_dir| {
         signVersionScripts(allocator, install_root, version_dir, sign_changed);
-        return;
-    }
-    if (silent) {
+    } else if (silent) {
         signActiveVersionScripts(allocator, install_root, sign_changed);
-        return;
+    } else {
+        signVersionScripts(allocator, install_root, null, sign_changed);
     }
-    signVersionScripts(allocator, install_root, null, sign_changed);
+    signPnpmGlobalBinScripts(allocator, sign_changed);
+}
+
+/// pnpm global launchers live outside the Node.js version tree. Sign them
+/// whenever reshim updates module shims so proxy script-trust checks pass.
+fn signPnpmGlobalBinScripts(allocator: std.mem.Allocator, sign_changed: bool) void {
+    const pnpm_home = std.process.getEnvVarOwned(allocator, "PNPM_HOME") catch return;
+    defer allocator.free(pnpm_home);
+    if (pnpm_home.len == 0) return;
+
+    const pnpm_home_bin = std.fs.path.join(allocator, &.{ pnpm_home, "bin" }) catch return;
+    defer allocator.free(pnpm_home_bin);
+
+    const is_abs = std.fs.path.isAbsolute(pnpm_home_bin);
+    var pnpm_bin_dir = if (is_abs)
+        std.fs.openDirAbsolute(pnpm_home_bin, .{}) catch return
+    else
+        std.fs.cwd().openDir(pnpm_home_bin, .{}) catch return;
+    pnpm_bin_dir.close();
+
+    const nvm_path = nodeversion.resolveNvmExePath(allocator) catch {
+        std.debug.print("nvm.exe not found under ProgramRoot; cannot re-sign pnpm global scripts\n", .{});
+        return;
+    };
+    defer allocator.free(nvm_path);
+    spawnSignVersionScripts(allocator, nvm_path, pnpm_home_bin, sign_changed);
 }
 
 fn signActiveVersionScripts(allocator: std.mem.Allocator, install_root: []const u8, sign_changed: bool) void {

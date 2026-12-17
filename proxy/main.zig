@@ -567,6 +567,17 @@ fn resolveYarnClassicGlobalCommand(allocator: std.mem.Allocator, command_name: [
     return resolveCommandInDir(allocator, bin, command_name);
 }
 
+/// pnpm installs global CLIs as `{name}.cmd` / `{name}.bat` under
+/// `PNPM_HOME\bin`. reshim scans that directory, so runtime resolution must
+/// check it too (not only for the `pnpm` stem itself).
+fn resolvePnpmGlobalBinCommand(allocator: std.mem.Allocator, command_name: []const u8) !?[]u8 {
+    const home = try pnpmHomeExeDir(allocator) orelse return null;
+    defer allocator.free(home);
+    const bin_dir = try std.fs.path.join(allocator, &.{ home, "bin" });
+    defer allocator.free(bin_dir);
+    return findLauncherCmd(allocator, bin_dir, command_name);
+}
+
 fn resolveDelegatedCommandPath(allocator: std.mem.Allocator, node_install_dir: []const u8, command_name: []const u8) ![]u8 {
     return (try resolveCommandInDir(allocator, node_install_dir, command_name)) orelse error.CommandNotFound;
 }
@@ -585,6 +596,9 @@ fn resolveDelegatedOrCorepackPath(
     }
 
     if (try resolveCommandInDir(allocator, node_install_dir, command_name)) |path| {
+        return path;
+    }
+    if (try resolvePnpmGlobalBinCommand(allocator, command_name)) |path| {
         return path;
     }
     if (try resolveYarnClassicGlobalCommand(allocator, command_name)) |path| {
@@ -3882,6 +3896,51 @@ test "resolveDelegatedOrCorepackPath uses Yarn Classic global bin" {
     const tsc_path = try resolveDelegatedOrCorepackPath(allocator, version_dir, "tsc", "24.21.0");
     defer allocator.free(tsc_path);
     try std.testing.expect(std.ascii.endsWithIgnoreCase(tsc_path, "node\\tsc.cmd") or std.ascii.endsWithIgnoreCase(tsc_path, "node/tsc.cmd"));
+}
+
+test "resolveDelegatedOrCorepackPath uses pnpm global bin" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("node");
+    try tmp.dir.makePath("bin");
+    try tmp.dir.writeFile(.{ .sub_path = "bin\\nrm.cmd", .data = "@ECHO off\r\n" });
+
+    const version_dir = try tmp.dir.realpathAlloc(allocator, "node");
+    defer allocator.free(version_dir);
+    const fake_home = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(fake_home);
+
+    const Env = struct {
+        extern "kernel32" fn SetEnvironmentVariableW(
+            lpName: [*:0]const u16,
+            lpValue: ?[*:0]const u16,
+        ) callconv(.winapi) std.os.windows.BOOL;
+
+        fn setPnpmHome(gpa: std.mem.Allocator, value: []const u8) !void {
+            const name_w = try std.unicode.utf8ToUtf16LeAllocZ(gpa, "PNPM_HOME");
+            defer gpa.free(name_w);
+            const value_w = try std.unicode.utf8ToUtf16LeAllocZ(gpa, value);
+            defer gpa.free(value_w);
+            if (SetEnvironmentVariableW(name_w, value_w) == 0) return error.SetEnvironmentVariableFailed;
+        }
+    };
+
+    const previous = std.process.getEnvVarOwned(allocator, "PNPM_HOME") catch null;
+    defer if (previous) |value| allocator.free(value);
+    try Env.setPnpmHome(allocator, fake_home);
+    defer {
+        if (previous) |value| {
+            Env.setPnpmHome(allocator, value) catch {};
+        } else {
+            Env.setPnpmHome(allocator, "") catch {};
+        }
+    }
+
+    const nrm_path = try resolveDelegatedOrCorepackPath(allocator, version_dir, "nrm", "24.21.0");
+    defer allocator.free(nrm_path);
+    try std.testing.expect(std.ascii.endsWithIgnoreCase(nrm_path, "bin\\nrm.cmd") or std.ascii.endsWithIgnoreCase(nrm_path, "bin/nrm.cmd"));
 }
 
 test "lastNpmrcPrefix keeps the last prefix and skips comments" {
