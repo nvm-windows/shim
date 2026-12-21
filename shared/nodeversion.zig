@@ -863,7 +863,26 @@ pub const NvmCommandOutcome = union(enum) {
     install_failed: u32,
 };
 
+const nvm_capture_env = "NVM_SHIM_NVM_CAPTURE";
+
+fn nvmCaptureAlreadyActive(allocator: std.mem.Allocator) bool {
+    const value = std.process.getEnvVarOwned(allocator, nvm_capture_env) catch return false;
+    defer allocator.free(value);
+    return value.len > 0;
+}
+
+fn nvmCaptureEnvMap(allocator: std.mem.Allocator) !std.process.EnvMap {
+    var env_map = try std.process.getEnvMap(allocator);
+    errdefer env_map.deinit();
+    try env_map.put(nvm_capture_env, "1");
+    return env_map;
+}
+
 pub fn runNvmExecutable(allocator: std.mem.Allocator, exe_path: []const u8, nvm_args: []const []const u8) !NvmCommandOutcome {
+    if (nvmCaptureAlreadyActive(allocator)) return .{ .spawn_failed = try allocator.dupe(u8, exe_path) };
+    if (std.fs.path.dirname(exe_path)) |dir| {
+        if (isActivationShimDirectory(dir)) return .exe_not_found;
+    }
     std.fs.accessAbsolute(exe_path, .{}) catch return .exe_not_found;
 
     var argv = try allocator.alloc([]const u8, nvm_args.len + 1);
@@ -873,7 +892,13 @@ pub fn runNvmExecutable(allocator: std.mem.Allocator, exe_path: []const u8, nvm_
         argv[i + 1] = arg;
     }
 
+    var env_map = nvmCaptureEnvMap(allocator) catch {
+        return .{ .spawn_failed = try allocator.dupe(u8, exe_path) };
+    };
+    defer env_map.deinit();
+
     var child = std.process.Child.init(argv, allocator);
+    child.env_map = &env_map;
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Inherit;
     child.stderr_behavior = .Inherit;
@@ -904,69 +929,104 @@ pub fn runNvmCommand(allocator: std.mem.Allocator, nvm_args: []const []const u8)
     return runNvmExecutable(allocator, nvm_exe, nvm_args);
 }
 
+/// True for the shim activation directories that must never be treated as ProgramRoot.
+/// `.nodejs` is a junction to `.shim`; a proxy copy named nvm.exe can live there.
+pub fn isActivationShimDirectory(path: []const u8) bool {
+    const trimmed = std.mem.trimRight(u8, path, "\\/");
+    if (trimmed.len == 0) return false;
+    const base = std.fs.path.basename(trimmed);
+    return std.ascii.eqlIgnoreCase(base, ".shim") or std.ascii.eqlIgnoreCase(base, ".nodejs");
+}
+
+fn tryAcceptProgramRoot(allocator: std.mem.Allocator, root: []const u8) !?[]u8 {
+    const trimmed = std.mem.trimRight(u8, std.mem.trim(u8, root, " \t\r\n\""), "\\/");
+    if (trimmed.len == 0) return null;
+    if (isActivationShimDirectory(trimmed)) return null;
+
+    const nvm_exe = try std.fs.path.join(allocator, &.{ trimmed, "nvm.exe" });
+    defer allocator.free(nvm_exe);
+    if (isActivationShimDirectory(std.fs.path.dirname(nvm_exe) orelse return null)) return null;
+    std.fs.accessAbsolute(nvm_exe, .{}) catch return null;
+    return try allocator.dupe(u8, trimmed);
+}
+
+fn tryAcceptProgramRootOwned(allocator: std.mem.Allocator, root: []u8) !?[]u8 {
+    defer allocator.free(root);
+    return tryAcceptProgramRoot(allocator, root);
+}
+
+fn nvmHomeFromRegistry(allocator: std.mem.Allocator) !?[]u8 {
+    const raw = registry.queryString(allocator, windows.HKEY_CURRENT_USER, "Environment", "NVM_HOME") catch return null;
+    defer allocator.free(raw);
+    const expanded = try expandEnv(allocator, raw);
+    errdefer allocator.free(expanded);
+    if (try tryAcceptProgramRoot(allocator, expanded)) |root| {
+        allocator.free(expanded);
+        return root;
+    }
+    allocator.free(expanded);
+    return null;
+}
+
+fn nvmHomeFromPath(allocator: std.mem.Allocator) !?[]u8 {
+    const path_env = std.process.getEnvVarOwned(allocator, "PATH") catch return null;
+    defer allocator.free(path_env);
+
+    var it = std.mem.splitScalar(u8, path_env, ';');
+    while (it.next()) |segment| {
+        const trimmed = std.mem.trim(u8, segment, " \t\r\n\"");
+        if (trimmed.len == 0) continue;
+        if (try tryAcceptProgramRoot(allocator, trimmed)) |root| return root;
+    }
+    return null;
+}
+
 /// ProgramRoot holds nvm.exe and utils\*. Prefer NVM_HOME, then self layout, then default LOCALAPPDATA path.
+/// Never treat `.shim` / `.nodejs` as ProgramRoot: those directories can contain a proxy named nvm.exe.
 pub fn resolveProgramRoot(allocator: std.mem.Allocator) ![]u8 {
     if (std.process.getEnvVarOwned(allocator, "NVM_HOME")) |home| {
         defer allocator.free(home);
-        const trimmed = std.mem.trimRight(u8, home, "\\/");
-        if (trimmed.len > 0) {
-            const nvm_exe = try std.fs.path.join(allocator, &.{ trimmed, "nvm.exe" });
-            defer allocator.free(nvm_exe);
-            if (std.fs.accessAbsolute(nvm_exe, .{})) |_| {
-                return try allocator.dupe(u8, trimmed);
-            } else |_| {}
-        }
+        if (try tryAcceptProgramRoot(allocator, home)) |root| return root;
     } else |_| {}
+
+    if (try nvmHomeFromRegistry(allocator)) |root| return root;
 
     const self_path = try std.fs.selfExePathAlloc(allocator);
     defer allocator.free(self_path);
     const self_dir = std.fs.path.dirname(self_path) orelse return error.ProgramRootNotFound;
     const self_base = std.fs.path.basename(self_path);
     const self_dir_base = std.fs.path.basename(self_dir);
+    const self_in_shim = isActivationShimDirectory(self_dir);
 
     // utils\reshim.exe / utils\proxy.exe → ProgramRoot = parent(utils)
     if (std.ascii.eqlIgnoreCase(self_dir_base, "utils")) {
         if (std.fs.path.dirname(self_dir)) |root| {
-            const nvm_exe = try std.fs.path.join(allocator, &.{ root, "nvm.exe" });
-            defer allocator.free(nvm_exe);
-            if (std.fs.accessAbsolute(nvm_exe, .{})) |_| {
-                return try allocator.dupe(u8, root);
-            } else |_| {}
+            if (try tryAcceptProgramRoot(allocator, root)) |accepted| return accepted;
         }
     }
 
-    // nvm.exe itself
-    if (std.ascii.eqlIgnoreCase(self_base, "nvm.exe")) {
-        return try allocator.dupe(u8, self_dir);
+    // Real nvm.exe lives in ProgramRoot. A proxy copied to .shim\nvm.exe must not win.
+    if (!self_in_shim and std.ascii.eqlIgnoreCase(self_base, "nvm.exe")) {
+        if (try tryAcceptProgramRoot(allocator, self_dir)) |accepted| return accepted;
     }
 
-    // Sibling nvm.exe (ProgramRoot == cwd of caller)
-    {
-        const nvm_exe = try std.fs.path.join(allocator, &.{ self_dir, "nvm.exe" });
-        defer allocator.free(nvm_exe);
-        if (std.fs.accessAbsolute(nvm_exe, .{})) |_| {
-            return try allocator.dupe(u8, self_dir);
-        } else |_| {}
+    // Sibling nvm.exe is valid only outside the activation shim directories.
+    if (!self_in_shim) {
+        if (try tryAcceptProgramRoot(allocator, self_dir)) |accepted| return accepted;
     }
 
     // Parent of self_dir (DataRoot\.shim → DataRoot when it equals ProgramRoot)
     if (std.fs.path.dirname(self_dir)) |parent| {
-        const nvm_exe = try std.fs.path.join(allocator, &.{ parent, "nvm.exe" });
-        defer allocator.free(nvm_exe);
-        if (std.fs.accessAbsolute(nvm_exe, .{})) |_| {
-            return try allocator.dupe(u8, parent);
-        } else |_| {}
+        if (try tryAcceptProgramRoot(allocator, parent)) |accepted| return accepted;
     }
 
     if (std.process.getEnvVarOwned(allocator, "LOCALAPPDATA")) |lad| {
         defer allocator.free(lad);
         const root = try std.fs.path.join(allocator, &.{ lad, "Author Software", "nvm" });
-        errdefer allocator.free(root);
-        const nvm_exe = try std.fs.path.join(allocator, &.{ root, "nvm.exe" });
-        defer allocator.free(nvm_exe);
-        try std.fs.accessAbsolute(nvm_exe, .{});
-        return root;
+        if (try tryAcceptProgramRootOwned(allocator, root)) |accepted| return accepted;
     } else |_| {}
+
+    if (try nvmHomeFromPath(allocator)) |root| return root;
 
     return error.ProgramRootNotFound;
 }
@@ -974,8 +1034,12 @@ pub fn resolveProgramRoot(allocator: std.mem.Allocator) ![]u8 {
 pub fn resolveNvmExePath(allocator: std.mem.Allocator) ![]u8 {
     const root = try resolveProgramRoot(allocator);
     defer allocator.free(root);
+    if (isActivationShimDirectory(root)) return error.ProgramRootNotFound;
     const nvm_exe = try std.fs.path.join(allocator, &.{ root, "nvm.exe" });
     errdefer allocator.free(nvm_exe);
+    if (isActivationShimDirectory(std.fs.path.dirname(nvm_exe) orelse return error.ProgramRootNotFound)) {
+        return error.ProgramRootNotFound;
+    }
     try std.fs.accessAbsolute(nvm_exe, .{});
     return nvm_exe;
 }
@@ -1286,6 +1350,7 @@ fn tryNodePathAtRoot(allocator: std.mem.Allocator, root: []const u8, version: []
 }
 
 fn execNvmCapture(allocator: std.mem.Allocator, nvm_args: []const []const u8) ![]u8 {
+    if (nvmCaptureAlreadyActive(allocator)) return error.CommandFailed;
     simulateNvmCommandLookup(allocator);
 
     const nvm_exe = try resolveNvmExePath(allocator);
@@ -1298,9 +1363,13 @@ fn execNvmCapture(allocator: std.mem.Allocator, nvm_args: []const []const u8) ![
         argv[i + 1] = arg;
     }
 
+    var env_map = nvmCaptureEnvMap(allocator) catch return error.CommandFailed;
+    defer env_map.deinit();
+
     const result = try std.process.Child.run(.{
         .allocator = allocator,
         .argv = argv,
+        .env_map = &env_map,
     });
     defer allocator.free(result.stderr);
 
@@ -1590,4 +1659,18 @@ test "nvm command runner reports a missing executable, a bad spawn, and the exit
 
     const ok = try runNvmExecutable(allocator, cmd, &.{ "/c", "exit 0" });
     try std.testing.expect(ok == .ok);
+}
+
+test "activation shim directories are never ProgramRoot" {
+    try std.testing.expect(isActivationShimDirectory("C:\\Users\\me\\AppData\\Local\\Author Software\\nvm\\.shim"));
+    try std.testing.expect(isActivationShimDirectory("C:\\Users\\me\\AppData\\Local\\Author Software\\nvm\\.nodejs"));
+    try std.testing.expect(isActivationShimDirectory("C:\\nvm\\.shim\\"));
+    try std.testing.expect(!isActivationShimDirectory("C:\\Users\\me\\AppData\\Local\\Author Software\\nvm"));
+    try std.testing.expect(!isActivationShimDirectory("C:\\Users\\me\\AppData\\Local\\Author Software\\nvm\\utils"));
+}
+
+test "nvm.exe inside .shim is rejected as the CLI" {
+    const allocator = std.testing.allocator;
+    const blocked = try runNvmExecutable(allocator, "C:\\Users\\me\\AppData\\Local\\Author Software\\nvm\\.shim\\nvm.exe", &.{ "list", "releases" });
+    try std.testing.expect(blocked == .exe_not_found);
 }

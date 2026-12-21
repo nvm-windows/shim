@@ -90,7 +90,7 @@ pub fn formatAutoInstallFailure(allocator: std.mem.Allocator, failure: AutoInsta
         .nvm_exe_not_found => std.fmt.allocPrint(allocator,
             \\Auto-install could not find nvm.exe.
             \\Set NVM_HOME to the folder that contains nvm.exe.
-            \\Searched NVM_HOME, the shim directory, and %LOCALAPPDATA%\Author Software\nvm.
+            \\Searched NVM_HOME, PATH, and %LOCALAPPDATA%\Author Software\nvm.
             \\Event code: NVM4308
             \\
         , .{}),

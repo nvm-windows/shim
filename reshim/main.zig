@@ -127,6 +127,8 @@ pub fn main() !void {
     cmd_names = try reconcileShimExecutables(allocator, shim_dir, proxy_path, program_node_shim, cmd_names, force, dry_run, &planned_removals);
     defer freeNameList(allocator, cmd_names);
 
+    reportReservedNvmCommand(allocator, silent, dry_run, planned_removals.items);
+
     if (dry_run) {
         try writeDryRunJson(allocator, cmd_names, planned_removals.items);
         return;
@@ -561,6 +563,15 @@ fn reconcileShimExecutables(
         if (std.ascii.eqlIgnoreCase(entry.name, "node.exe")) continue;
         if (entry.name.len <= 4) continue;
 
+        // Never keep a proxy named nvm.exe: it collides with the real CLI (#1602).
+        if (std.ascii.eqlIgnoreCase(entry.name, "nvm.exe")) {
+            try removals.append(allocator, .{
+                .file_name = try allocator.dupe(u8, entry.name),
+                .log_module_removed = false,
+            });
+            continue;
+        }
+
         const base_name = entry.name[0 .. entry.name.len - 4];
         const key = try allocator.dupe(u8, base_name);
         defer allocator.free(key);
@@ -652,6 +663,7 @@ fn freeNameList(allocator: std.mem.Allocator, names: []const []const u8) void {
 }
 
 fn collectCmdNamesFromInstallRoot(allocator: std.mem.Allocator, install_root: []const u8) ![]const []const u8 {
+    skipped_reserved_nvm_command = false;
     var dedupe = std.StringHashMap(void).init(allocator);
     defer {
         var it = dedupe.keyIterator();
@@ -685,6 +697,7 @@ fn collectCmdNamesFromInstallRoot(allocator: std.mem.Allocator, install_root: []
 }
 
 fn collectCmdNamesFromVersionDir(allocator: std.mem.Allocator, version_dir_path: []const u8) ![]const []const u8 {
+    skipped_reserved_nvm_command = false;
     var dedupe = std.StringHashMap(void).init(allocator);
     defer {
         var it = dedupe.keyIterator();
@@ -788,12 +801,51 @@ fn appendYarnClassicBinCmdNames(
     try collectCmdNamesFromCommandDirectory(allocator, &yarn_bin_dir, dedupe, names);
 }
 
+var skipped_reserved_nvm_command = false;
+
+const reserved_nvm_command_warning =
+    "Skipped global command 'nvm': that name is reserved for NVM for Windows. The module can stay installed, but nvm will continue to run nvm.exe.";
+
+fn isReservedShimCommandName(name: []const u8) bool {
+    // A proxy named nvm.exe in .shim makes auto-detect re-enter the shim (#1602).
+    return std.ascii.eqlIgnoreCase(name, "nvm");
+}
+
+fn plannedRemovalsIncludeNvm(planned_removals: []const []const u8) bool {
+    for (planned_removals) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "nvm.exe")) return true;
+    }
+    return false;
+}
+
+fn reportReservedNvmCommand(
+    allocator: std.mem.Allocator,
+    silent: bool,
+    dry_run: bool,
+    planned_removals: []const []const u8,
+) void {
+    if (!skipped_reserved_nvm_command and !plannedRemovalsIncludeNvm(planned_removals)) return;
+
+    // Silent post-install reshim discards stdout/stderr, so the event log is the record.
+    if (!dry_run) {
+        eventlog.writeWarning(allocator, "reshim", reserved_nvm_command_warning);
+    }
+    if (!silent) {
+        std.debug.print("{s}\n", .{reserved_nvm_command_warning});
+    }
+}
+
 fn appendUniqueCommandName(
     allocator: std.mem.Allocator,
     dedupe: *std.StringHashMap(void),
     names: *std.ArrayListUnmanaged([]const u8),
     base_name: []const u8,
 ) !void {
+    if (isReservedShimCommandName(base_name)) {
+        skipped_reserved_nvm_command = true;
+        return;
+    }
+
     const key = try allocator.dupe(u8, base_name);
     _ = std.ascii.lowerString(key, key);
 
@@ -929,4 +981,41 @@ test "collectCmdNamesFromVersionDir includes Yarn Classic global cmds" {
         if (std.ascii.eqlIgnoreCase(name, "vue")) found_vue = true;
     }
     try std.testing.expect(found_vue);
+}
+
+test "reserved nvm command is never collected as a global shim" {
+    try std.testing.expect(isReservedShimCommandName("nvm"));
+    try std.testing.expect(isReservedShimCommandName("NVM"));
+    try std.testing.expect(!isReservedShimCommandName("npm"));
+}
+
+test "collectCmdNamesFromVersionDir skips nvm.cmd" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "nvm.cmd", .data = "@ECHO off\r\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "vue.cmd", .data = "@ECHO off\r\n" });
+
+    const version_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(version_dir);
+
+    const names = try collectCmdNamesFromVersionDir(allocator, version_dir);
+    defer freeNameList(allocator, names);
+
+    var found_nvm = false;
+    var found_vue = false;
+    for (names) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "nvm")) found_nvm = true;
+        if (std.ascii.eqlIgnoreCase(name, "vue")) found_vue = true;
+    }
+    try std.testing.expect(!found_nvm);
+    try std.testing.expect(found_vue);
+    try std.testing.expect(skipped_reserved_nvm_command);
+}
+
+test "reserved nvm warning covers a skipped command and a leftover shim" {
+    try std.testing.expect(std.mem.indexOf(u8, reserved_nvm_command_warning, "reserved for NVM for Windows") != null);
+    try std.testing.expect(plannedRemovalsIncludeNvm(&[_][]const u8{"nvm.exe"}));
+    try std.testing.expect(!plannedRemovalsIncludeNvm(&[_][]const u8{"npm.exe"}));
 }
