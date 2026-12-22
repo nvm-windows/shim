@@ -1144,10 +1144,26 @@ pub fn detectPackageManagerConstraintFromFile(allocator: std.mem.Allocator, file
     return null;
 }
 
+/// Maps an invoked command to the package manager named in package.json.
+/// npx ships with npm, yarnpkg is yarn, and pnpx/pnx are pnpm runners.
+pub fn canonicalPackageManagerName(command_name: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(command_name, "npx")) return "npm";
+    if (std.ascii.eqlIgnoreCase(command_name, "yarnpkg")) return "yarn";
+    if (std.ascii.eqlIgnoreCase(command_name, "pnpx") or std.ascii.eqlIgnoreCase(command_name, "pnx")) return "pnpm";
+    return command_name;
+}
+
+pub fn packageManagerNamesMatch(required_name: []const u8, invoked_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(
+        canonicalPackageManagerName(required_name),
+        canonicalPackageManagerName(invoked_name),
+    );
+}
+
 pub fn resolvePackageManagerVersion(allocator: std.mem.Allocator, node_bin: []const u8, command_name: []const u8, command_path: []const u8) !?[]u8 {
     const node_install_dir = std.fs.path.dirname(node_bin) orelse return null;
 
-    const package_name = if (std.ascii.eqlIgnoreCase(command_name, "npx")) "npm" else command_name;
+    const package_name = canonicalPackageManagerName(command_name);
     const package_json = try std.fs.path.join(allocator, &.{ node_install_dir, "node_modules", package_name, "package.json" });
     defer allocator.free(package_json);
 
@@ -1590,4 +1606,23 @@ test "nvm command runner reports a missing executable, a bad spawn, and the exit
 
     const ok = try runNvmExecutable(allocator, cmd, &.{ "/c", "exit 0" });
     try std.testing.expect(ok == .ok);
+}
+
+test "canonicalPackageManagerName maps runner aliases to the package manager" {
+    try std.testing.expectEqualStrings("npm", canonicalPackageManagerName("npx"));
+    try std.testing.expectEqualStrings("npm", canonicalPackageManagerName("NPX"));
+    try std.testing.expectEqualStrings("npm", canonicalPackageManagerName("npm"));
+    try std.testing.expectEqualStrings("yarn", canonicalPackageManagerName("yarnpkg"));
+    try std.testing.expectEqualStrings("pnpm", canonicalPackageManagerName("pnpx"));
+    try std.testing.expectEqualStrings("pnpm", canonicalPackageManagerName("pnx"));
+    try std.testing.expectEqualStrings("pnpm", canonicalPackageManagerName("pnpm"));
+}
+
+test "packageManagerNamesMatch treats npx as npm" {
+    try std.testing.expect(packageManagerNamesMatch("npm", "npx"));
+    try std.testing.expect(packageManagerNamesMatch("NPM", "npx"));
+    try std.testing.expect(packageManagerNamesMatch("yarn", "yarnpkg"));
+    try std.testing.expect(packageManagerNamesMatch("pnpm", "pnpx"));
+    try std.testing.expect(!packageManagerNamesMatch("npm", "yarn"));
+    try std.testing.expect(!packageManagerNamesMatch("npm", "pnpm"));
 }
