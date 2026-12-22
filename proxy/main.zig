@@ -466,7 +466,7 @@ fn enforcePackageManagerConstraint(
     }
     defer constraint.?.deinit(allocator);
 
-    if (!std.ascii.eqlIgnoreCase(constraint.?.name, command_name)) {
+    if (!nodeversion.packageManagerNamesMatch(constraint.?.name, command_name)) {
         const name_mismatch_message = try std.fmt.allocPrint(
             allocator,
             "invoked package manager {s} does not match required {s} in {s} (devEngines.packageManager)",
@@ -527,10 +527,10 @@ fn handlePackageManagerMismatchAction(
 }
 
 fn isConstrainedPackageManagerHardlink(command_name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(command_name, "npm") or
-        std.ascii.eqlIgnoreCase(command_name, "npx") or
-        std.ascii.eqlIgnoreCase(command_name, "pnpm") or
-        std.ascii.eqlIgnoreCase(command_name, "yarn");
+    const canonical = nodeversion.canonicalPackageManagerName(command_name);
+    return std.ascii.eqlIgnoreCase(canonical, "npm") or
+        std.ascii.eqlIgnoreCase(canonical, "pnpm") or
+        std.ascii.eqlIgnoreCase(canonical, "yarn");
 }
 
 fn resolveCommandInDir(allocator: std.mem.Allocator, dir_path: []const u8, command_name: []const u8) !?[]u8 {
@@ -3618,6 +3618,14 @@ test "yarn package json major comes from the yarn package version" {
     try std.testing.expectEqual(@as(?u32, 1), yarnMajorFromYarnPackageJson(allocator, "{\"name\":\"yarn\",\"version\":\"1.22.22\"}"));
     try std.testing.expectEqual(@as(?u32, 4), yarnMajorFromYarnPackageJson(allocator, "{\"name\":\"yarn\",\"version\":\"4.9.1\"}"));
     try std.testing.expect(yarnMajorFromYarnPackageJson(allocator, "{\"name\":\"corepack\",\"version\":\"0.30.0\"}") == null);
+}
+
+test "npx matches a required npm package manager" {
+    try std.testing.expect(nodeversion.packageManagerNamesMatch("npm", "npx"));
+    try std.testing.expect(isConstrainedPackageManagerHardlink("npx"));
+    try std.testing.expect(isConstrainedPackageManagerHardlink("yarnpkg"));
+    try std.testing.expect(isConstrainedPackageManagerHardlink("pnpx"));
+    try std.testing.expect(!nodeversion.packageManagerNamesMatch("npm", "pnpm"));
 }
 
 test "project packageManager field selects the yarn major" {
