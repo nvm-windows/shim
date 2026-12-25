@@ -5,6 +5,7 @@ const registry = @import("registry");
 const wintrust = @import("wintrust");
 const pe_version = @import("pe_version");
 const nodeversion = @import("nodeversion");
+const unicode_case = @import("unicode_case.zig");
 
 const bcrypt_ms_primitive_provider = "Microsoft Primitive Provider";
 const bcrypt_ecdsa_p256 = "ECDSA_P256";
@@ -361,7 +362,10 @@ pub fn ensureNodeTrusted(
     };
     defer allocator.free(normalized);
 
-    if (!pathsEqual(normalized, entry.path)) {
+    const node_path_equal = pathsEqual(allocator, normalized, entry.path) catch {
+        return VerifyOutcome.failedStatic("unable to compare Node.js executable path");
+    };
+    if (!node_path_equal) {
         return runFullVerifyAfterCacheChange(allocator, node_exe_path, allowed_signers, .path_changed, expected_version);
     }
     if (entry.size != stat.size or entry.mtime != stat.mtime) {
@@ -513,9 +517,8 @@ pub fn cacheKeyForPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const normalized = try normalizeNodePath(allocator, path);
     defer allocator.free(normalized);
 
-    const lower_buf = try allocator.dupe(u8, normalized);
+    const lower_buf = try unicode_case.utf8ToLowerAlloc(allocator, normalized);
     defer allocator.free(lower_buf);
-    for (lower_buf) |*c| c.* = std.ascii.toLower(c.*);
 
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lower_buf, &hash, .{});
@@ -545,9 +548,8 @@ pub fn canonicalPayload(
     const normalized = try normalizeNodePath(allocator, path);
     defer allocator.free(normalized);
 
-    const lower_buf = try allocator.dupe(u8, normalized);
+    const lower_buf = try unicode_case.utf8ToLowerAlloc(allocator, normalized);
     defer allocator.free(lower_buf);
-    for (lower_buf) |*c| c.* = std.ascii.toLower(c.*);
 
     const upper_thumb_buf = try allocator.dupe(u8, std.mem.trim(u8, thumbprint, " \t\r\n"));
     defer allocator.free(upper_thumb_buf);
@@ -893,9 +895,8 @@ pub fn canonicalScriptPayload(
     const normalized = try normalizeNodePath(allocator, path);
     defer allocator.free(normalized);
 
-    const lower_buf = try allocator.dupe(u8, normalized);
+    const lower_buf = try unicode_case.utf8ToLowerAlloc(allocator, normalized);
     defer allocator.free(lower_buf);
-    for (lower_buf) |*c| c.* = std.ascii.toLower(c.*);
 
     const lower_digest_buf = try allocator.dupe(u8, std.mem.trim(u8, digest, " \t\r\n"));
     defer allocator.free(lower_digest_buf);
@@ -967,7 +968,10 @@ pub fn ensureDelegatedScriptTrusted(
     };
     defer allocator.free(normalized);
 
-    if (!pathsEqual(normalized, entry.path)) {
+    const script_path_equal = pathsEqual(allocator, normalized, entry.path) catch {
+        return VerifyOutcome.failedStatic("unable to compare delegated script path");
+    };
+    if (!script_path_equal) {
         return VerifyOutcome.failedStatic("delegated script path mismatch");
     }
     if (entry.size != stat.size or entry.mtime != stat.mtime) {
@@ -995,9 +999,8 @@ pub fn ensureDelegatedScriptTrusted(
     return .{ .result = .trusted_cache };
 }
 
-fn pathsEqual(left: []const u8, right: []const u8) bool {
-    if (std.mem.eql(u8, left, right)) return true;
-    return std.ascii.eqlIgnoreCase(left, right);
+fn pathsEqual(allocator: std.mem.Allocator, left: []const u8, right: []const u8) !bool {
+    return unicode_case.eqlIgnoreCase(allocator, left, right);
 }
 
 test "VerifyOutcome setReason formats disallowed signer" {
@@ -1079,6 +1082,30 @@ test "cacheKeyForPath lowercases path component" {
     defer allocator.free(right);
 
     try std.testing.expectEqualStrings(left, right);
+}
+
+test "cacheKeyForPath lowercases non-ASCII path letters" {
+    const allocator = std.testing.allocator;
+    const left = try cacheKeyForPath(allocator, "C:\\Users\\Александр\\AppData\\Local\\Author Software\\nvm\\installs\\v22.24.0\\node_modules\\npm\\bin\\npm-cli.js");
+    defer allocator.free(left);
+    const right = try cacheKeyForPath(allocator, "c:\\users\\александр\\appdata\\local\\author software\\nvm\\installs\\v22.24.0\\node_modules\\npm\\bin\\npm-cli.js");
+    defer allocator.free(right);
+
+    try std.testing.expectEqualStrings(left, right);
+    // Matches Go strings.ToLower cache keys written by nvm.exe.
+    try std.testing.expectEqualStrings("9f51766d4b60a28b7bca6ca86d8d0061f3ad4776dd059b33922a370fa319d15f", left);
+
+    const payload = try canonicalScriptPayload(
+        allocator,
+        "C:\\Users\\Александр\\AppData\\Local\\Author Software\\nvm\\installs\\v22.24.0\\node_modules\\npm\\bin\\npm-cli.js",
+        1,
+        2,
+        "ABC",
+        .{ .volume_serial = 3, .file_id = 4, .usn = 5 },
+    );
+    defer allocator.free(payload);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "c:\\users\\александр\\") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "Александр") == null);
 }
 
 test "verifyCacheSignature accepts exported fixture" {
